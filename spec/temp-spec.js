@@ -1,90 +1,92 @@
-const fs = require("fs");
-const path = require("path");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const { finished } = require("node:stream/promises");
+const { afterEach, describe, it } = require("node:test");
+const { promisify } = require("node:util");
 const temp = require("../lib/temp");
 
 temp.track();
 
 describe("temp", () => {
-  // Specs share the module-level tracking lists, so clear any residue between
-  // them to keep the cleanup counts independent of spec ordering.
-  beforeEach(() => temp.cleanupSync());
+  // Keep the shared tracking lists independent of test ordering and failures.
+  afterEach(() => temp.cleanupSync());
 
-  it("mkdir", (done) => {
-    temp.mkdir("foo", (err, tpath) => {
-      expect(err).toBeFalsy();
-      expect(path.basename(tpath).slice(0, 3)).toBe("foo");
-      expect(fs.existsSync(tpath)).toBe(true);
+  it("mkdir", async () => {
+    const directory = await promisify(temp.mkdir)("foo");
+    assert.equal(path.basename(directory).slice(0, 3), "foo");
+    assert.equal(fs.existsSync(directory), true);
 
-      fs.writeFileSync(path.join(tpath, "a file"), "a content");
-      temp.cleanupSync();
-      expect(fs.existsSync(tpath)).toBe(false);
-      done();
-    });
+    fs.writeFileSync(path.join(directory, "a file"), "a content");
+    temp.cleanupSync();
+    assert.equal(fs.existsSync(directory), false);
   });
 
-  it("open", (done) => {
-    temp.open("bar", (err, info) => {
-      expect(typeof info).toBe("object");
-      expect(typeof info.fd).toBe("number");
+  it("open", async () => {
+    const info = await promisify(temp.open)("bar");
+    assert.equal(typeof info, "object");
+    assert.equal(typeof info.fd, "number");
+    try {
       fs.writeSync(info.fd, "foo");
+    } finally {
       fs.closeSync(info.fd);
-      expect(typeof info.path).toBe("string");
-      expect(fs.existsSync(info.path)).toBe(true);
+    }
+    assert.equal(typeof info.path, "string");
+    assert.equal(fs.existsSync(info.path), true);
 
-      temp.cleanupSync();
-      expect(fs.existsSync(info.path)).toBe(false);
-      done();
-    });
+    temp.cleanupSync();
+    assert.equal(fs.existsSync(info.path), false);
   });
 
-  it("stream", (done) => {
+  it("stream", async () => {
     const stream = temp.createWriteStream("baz");
-    expect(stream instanceof fs.WriteStream).toBe(true);
+    assert.ok(stream instanceof fs.WriteStream);
+    const closed = finished(stream);
     stream.write("foo");
-    stream.end("More text here\nand more...", () => {
-      expect(fs.existsSync(stream.path)).toBe(true);
+    stream.end("More text here\nand more...");
+    await closed;
+    assert.equal(fs.existsSync(stream.path), true);
 
-      const tempDir = temp.mkdirSync("foobar");
-      expect(fs.existsSync(tempDir)).toBe(true);
+    const directory = temp.mkdirSync("foobar");
+    assert.equal(fs.existsSync(directory), true);
 
-      temp.cleanupSync();
-      expect(fs.existsSync(stream.path)).toBe(false);
-      expect(fs.existsSync(tempDir)).toBe(false);
-      done();
-    });
+    temp.cleanupSync();
+    assert.equal(fs.existsSync(stream.path), false);
+    assert.equal(fs.existsSync(directory), false);
   });
 
-  it("cleanup", (done) => {
+  it("cleanup", async () => {
     // Make a temp file just to clean up.
     const tempFile = temp.openSync();
-    fs.writeSync(tempFile.fd, "foo");
-    fs.closeSync(tempFile.fd);
-    expect(fs.existsSync(tempFile.path)).toBe(true);
+    try {
+      fs.writeSync(tempFile.fd, "foo");
+    } finally {
+      fs.closeSync(tempFile.fd);
+    }
+    assert.equal(fs.existsSync(tempFile.path), true);
 
-    temp.cleanup((err, counts) => {
-      expect(err).toBeFalsy();
-      expect(fs.existsSync(tempFile.path)).toBe(false);
-      expect(counts.files).toBe(1);
-      done();
-    });
+    const counts = await promisify(temp.cleanup)();
+    assert.equal(fs.existsSync(tempFile.path), false);
+    assert.equal(counts.files, 1);
   });
 
   it("path", () => {
     let tempPath = temp.path();
-    expect(path.dirname(tempPath)).toBe(temp.dir);
+    assert.equal(path.dirname(tempPath), temp.dir);
 
     tempPath = temp.path({ dir: process.cwd() });
-    expect(path.dirname(tempPath)).toBe(process.cwd());
+    assert.equal(path.dirname(tempPath), process.cwd());
   });
 
   it("attaches at most one exit listener no matter how many temp files are created", () => {
-    // temp's exit listener is attached on the first tracked path (earlier specs),
-    // so creating many more must not add any additional listeners. Compare against
-    // the current count rather than an absolute, since the test runner adds its own.
-    const before = process.listeners("exit").length;
-    for (let i = 0; i <= 10; i++) {
-      temp.openSync();
+    const before = process.listenerCount("exit");
+    fs.closeSync(temp.openSync().fd);
+    const afterFirstPath = process.listenerCount("exit");
+    assert.ok(afterFirstPath <= before + 1);
+
+    for (let i = 0; i < 10; i++) {
+      fs.closeSync(temp.openSync().fd);
     }
-    expect(process.listeners("exit").length).toBe(before);
+    assert.equal(process.listenerCount("exit"), afterFirstPath);
   });
 });
